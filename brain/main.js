@@ -103,6 +103,7 @@ async function warm() {
   for (const m of store.modes()) {
     for (const t of engine.queue(m.id, { n: 10 })) {
       if (!open) return;
+      while (conductor.hungry()) await new Promise(r => setTimeout(r, 1000));
       if (matchedId(store, t.id) === undefined) saveMatch(store, t.id, await find(t));
     }
   }
