@@ -2,3 +2,7 @@
 /ready/
 /build/
 /songs.local.json
+/apple-matches.local.json
+/seed.local.db*
+/config.local.json
+node_modules/

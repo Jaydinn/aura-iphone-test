@@ -1,225 +1,165 @@
-import SwiftUI
-import MediaPlayer
+import UIKit
+import WebKit
 
-// A small test: can an app installed with a free Apple ID hand Apple Music an exact list of songs,
-// and what can it still see once the phone has been locked?
+// Aura on the iPhone. The screens are Aura's own web page, shown from inside the app (aura://app); Brain runs the engine
+// and AppleMusic plays the songs.
 
-struct Song: Codable, Identifiable {
-    let id: String
-    let title: String
-    let artist: String
-    let seconds: Double
-}
+final class Screens: UIViewController, WKScriptMessageHandlerWithReply, WKURLSchemeHandler, WKNavigationDelegate, WKUIDelegate {
+    private let brain: Brain
+    private var web: WKWebView!
+    private var waiting = Set<ObjectIdentifier>()
+    private let files = Bundle.main.url(forResource: "web", withExtension: nil)!
+    private let net: URLSession = {
+        let c = URLSessionConfiguration.default
+        c.requestCachePolicy = .returnCacheDataElseLoad
+        return URLSession(configuration: c)
+    }()
 
-enum PlayerKind: String {
-    case system = "Test 1 (Music app)"
-    case own = "Test 2 (inside Aura)"
-}
+    init(brain: Brain) { self.brain = brain; super.init(nibName: nil, bundle: nil) }
+    required init?(coder: NSCoder) { fatalError() }
 
-@MainActor
-final class Tester: ObservableObject {
-    @Published var lines: [String] = []
-    @Published var nowPlaying = "Nothing yet"
-    @Published var busy = false
+    override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
 
-    let songs: [Song]
-    private let system = MPMusicPlayerController.systemMusicPlayer
-    private let own = MPMusicPlayerController.applicationQueuePlayer
-    private var kind: PlayerKind?
-    private var leftAt: Date?
-    private var leftIndex = 0
-    private var leftTime = 0.0
-    private let file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("results.txt")
-
-    private var player: MPMusicPlayerController? {
-        switch kind {
-        case .system: return system
-        case .own: return own
-        case nil: return nil
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = UIColor(red: 5/255, green: 5/255, blue: 7/255, alpha: 1)
+        let c = WKWebViewConfiguration()
+        c.setURLSchemeHandler(self, forURLScheme: "aura")
+        c.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "aura")
+        c.allowsInlineMediaPlayback = true
+        c.mediaTypesRequiringUserActionForPlayback = []
+        web = WKWebView(frame: view.bounds, configuration: c)
+        web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        web.isOpaque = false
+        web.backgroundColor = .clear
+        web.scrollView.contentInsetAdjustmentBehavior = .never
+        web.navigationDelegate = self
+        web.uiDelegate = self
+        web.allowsLinkPreview = false
+        if #available(iOS 16.4, *) { web.isInspectable = true }
+        view.addSubview(web)
+        brain.onScreen = { [weak self] json in
+            self?.web.callAsyncJavaScript("window.auraEvent && window.auraEvent(JSON.parse(x))", arguments: ["x": json], in: nil, in: .page, completionHandler: nil)
         }
+        load()
+    }
+    private func load() { web.load(URLRequest(url: URL(string: "aura://app/index.html")!)) }
+
+    // iOS may drop the screens to save memory while music plays. Bring them back; the engine still knows what's on.
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { Log.add("screens reloaded"); load() }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let u = action.request.url, u.scheme != "aura", u.scheme != "about" else { decisionHandler(.allow); return }
+        if action.navigationType == .linkActivated, u.scheme == "https" { UIApplication.shared.open(u) }
+        decisionHandler(.cancel)
+    }
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let u = action.request.url, u.scheme == "https" { UIApplication.shared.open(u) }
+        return nil
     }
 
-    init() {
-        if let url = Bundle.main.url(forResource: "songs", withExtension: "json"),
-           let data = try? Data(contentsOf: url),
-           let list = try? JSONDecoder().decode([Song].self, from: data) {
-            songs = list
+    // Questions from the screens to the engine.
+    func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage, replyHandler: @escaping (Any?, String?) -> Void) {
+        guard let m = message.body as? [String: Any], let method = m["method"] as? String, let path = m["path"] as? String else { replyHandler(nil, "bad message"); return }
+        if path == "/native/log" { replyHandler(["status": 200, "body": String(decoding: (try? JSONSerialization.data(withJSONObject: ["text": Log.text()])) ?? Data(), as: UTF8.self)], nil); return }
+        brain.ask(method, path, m["body"] as? String) { code, text in replyHandler(["status": code, "body": text], nil) }
+    }
+
+    // Aura's files, plus covers and preview sound fetched on the page's behalf.
+    func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+        waiting.insert(ObjectIdentifier(task))
+        guard let url = task.request.url else { answer(task, 400, "text/plain", Data()); return }
+        if url.path.hasPrefix("/api/preview/") {
+            brain.ask("GET", "/native/preview?id=\(url.lastPathComponent)", nil) { [weak self] _, text in
+                let j = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any]
+                self?.relay(task, j?["url"] as? String)
+            }
+        } else if url.path == "/api/img" {
+            relay(task, URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "u" }?.value)
         } else {
-            songs = []
+            let file = files.appendingPathComponent(url.path == "/" ? "index.html" : url.path).standardizedFileURL
+            guard file.path.hasPrefix(files.standardizedFileURL.path), let data = try? Data(contentsOf: file) else { answer(task, 404, "text/plain", Data()); return }
+            let types = ["html": "text/html", "js": "text/javascript", "css": "text/css", "svg": "image/svg+xml", "png": "image/png", "webmanifest": "application/manifest+json"]
+            answer(task, 200, types[file.pathExtension] ?? "application/octet-stream", data)
         }
-        if let old = try? String(contentsOf: file, encoding: .utf8) {
-            lines = old.split(separator: "\n").map(String.init)
-        }
-        for p in [system, own as MPMusicPlayerController] {
-            p.beginGeneratingPlaybackNotifications()
-            NotificationCenter.default.addObserver(forName: .MPMusicPlayerControllerNowPlayingItemDidChange, object: p, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.changed(p, "song changed") }
+    }
+    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) { waiting.remove(ObjectIdentifier(task)) }
+
+    private func relay(_ task: WKURLSchemeTask, _ address: String?) {
+        guard let address, let u = URL(string: address), u.scheme == "https", let host = u.host,
+              host.hasSuffix(".dzcdn.net") || host == "deezer.com" || host.hasSuffix(".deezer.com") else { answer(task, 404, "text/plain", Data()); return }
+        net.dataTask(with: u) { data, response, _ in
+            DispatchQueue.main.async {
+                let code = (response as? HTTPURLResponse)?.statusCode ?? 502
+                self.answer(task, code, response?.mimeType ?? "application/octet-stream", data ?? Data())
             }
-            NotificationCenter.default.addObserver(forName: .MPMusicPlayerControllerPlaybackStateDidChange, object: p, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.changed(p, "state changed") }
+        }.resume()
+    }
+    private func answer(_ task: WKURLSchemeTask, _ code: Int, _ type: String, _ data: Data) {
+        guard waiting.remove(ObjectIdentifier(task)) != nil, let url = task.request.url else { return }
+        let text = type.hasPrefix("text/") ? type + "; charset=utf-8" : type
+        task.didReceive(HTTPURLResponse(url: url, statusCode: code, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": text, "Content-Length": "\(data.count)", "Cache-Control": "no-cache", "Access-Control-Allow-Origin": "*"])!)
+        task.didReceive(data)
+        task.didFinish()
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        #if targetEnvironment(simulator)
+        if let script = ProcessInfo.processInfo.environment["AURA_SMOKE"] {
+            web.callAsyncJavaScript(script, arguments: [:], in: nil, in: .page) { r in
+                switch r { case .success(let v): Log.add("SMOKE \(v)"); case .failure(let e): Log.add("SMOKE FAILED \(e)") }
             }
         }
-        log("Opened on iOS \(UIDevice.current.systemVersion), \(songs.count) songs loaded")
-    }
-
-    func log(_ text: String) {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss"
-        let away = UIApplication.shared.applicationState == .background ? " [while away]" : ""
-        lines.append("\(f.string(from: Date()))\(away) \(text)")
-        try? lines.joined(separator: "\n").write(to: file, atomically: true, encoding: .utf8)
-    }
-
-    func clear() {
-        lines = []
-        log("Cleared")
-    }
-
-    private func state(_ p: MPMusicPlayerController) -> String {
-        switch p.playbackState {
-        case .playing: return "playing"
-        case .paused: return "paused"
-        case .stopped: return "stopped"
-        case .interrupted: return "interrupted"
-        case .seekingForward, .seekingBackward: return "seeking"
-        @unknown default: return "unknown"
-        }
-    }
-
-    private func describe(_ p: MPMusicPlayerController) -> String {
-        let item = p.nowPlayingItem
-        let index = p.indexOfNowPlayingItem
-        let place = index == NSNotFound ? "no position" : "#\(index + 1)"
-        let t = p.currentPlaybackTime
-        return "\(place) \(item?.title ?? "no title") id=\(item?.playbackStoreID ?? "none") at \(t.isFinite ? Int(t) : 0)s, \(state(p))"
-    }
-
-    private func changed(_ p: MPMusicPlayerController, _ what: String) {
-        guard let player, p === player else { return }
-        nowPlaying = p.nowPlayingItem?.title ?? "Nothing"
-        log("\(what): \(describe(p))")
-    }
-
-    func start(_ which: PlayerKind) async {
-        guard !busy else { return }
-        guard !songs.isEmpty else { log("No songs inside this build"); return }
-        busy = true
-        defer { busy = false }
-        log("--- \(which.rawValue) ---")
-
-        let allowed = await withCheckedContinuation { (c: CheckedContinuation<MPMediaLibraryAuthorizationStatus, Never>) in
-            MPMediaLibrary.requestAuthorization { c.resume(returning: $0) }
-        }
-        guard allowed == .authorized else {
-            log("FAILED: no permission for Apple Music (status \(allowed.rawValue)). Turn it on in Settings, then Aura Test.")
-            return
-        }
-        log("Permission: OK")
-
-        player?.stop()
-        kind = which
-        guard let p = player else { return }
-        p.repeatMode = .none
-        p.shuffleMode = .off
-        p.setQueue(with: MPMusicPlayerStoreQueueDescriptor(storeIDs: songs.map(\.id)))
-        let error = await withCheckedContinuation { (c: CheckedContinuation<Error?, Never>) in
-            p.prepareToPlay { c.resume(returning: $0) }
-        }
-        if let error {
-            let e = error as NSError
-            log("FAILED to load the songs: \(e.domain) \(e.code) \(e.localizedDescription)")
-            return
-        }
-        log("Songs loaded: OK")
-        p.play()
-        try? await Task.sleep(nanoseconds: 3_000_000_000)
-        log("3 s after play: \(describe(p))")
-    }
-
-    func skip() {
-        guard let player else { log("Start a test first"); return }
-        log("Skip tapped in the app")
-        player.skipToNextItem()
-    }
-
-    func left() {
-        guard let player, leftAt == nil else { return }
-        leftAt = Date()
-        leftIndex = player.indexOfNowPlayingItem
-        leftTime = player.currentPlaybackTime
-        log("Left the app: \(describe(player))")
-    }
-
-    func cameBack() {
-        guard let player, let since = leftAt else { return }
-        leftAt = nil
-        let away = Date().timeIntervalSince(since)
-        log("Back after \(Int(away))s: \(describe(player))")
-        // Further along than the clock allows means something was skipped while the app couldn't watch.
-        let index = player.indexOfNowPlayingItem
-        guard leftIndex != NSNotFound, index != NSNotFound, songs.indices.contains(leftIndex), songs.indices.contains(index), index > leftIndex else { return }
-        let between = songs[leftIndex..<index].map(\.seconds).reduce(0, +)
-        let needed = between - leftTime + player.currentPlaybackTime
-        log("Moved \(index - leftIndex) songs: \(Int(needed))s of music in \(Int(away))s, so \(needed > away + 8 ? "skips happened" : "no skip is certain")")
+        #endif
     }
 }
 
-struct ContentView: View {
-    @StateObject private var t = Tester()
-    @Environment(\.scenePhase) private var phase
-    @State private var copied = false
+final class AppDelegate: UIResponder, UIApplicationDelegate {
+    let brain = Brain()
+    private var music: MusicPlayer!
 
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("Aura Test").font(.largeTitle.bold())
-                ForEach(Array(t.songs.enumerated()), id: \.offset) { i, s in
-                    VStack(alignment: .leading) {
-                        Text("\(i + 1). \(s.title)").font(.headline)
-                        Text(s.artist).font(.subheadline).foregroundStyle(.secondary)
-                    }
-                }
-                big("Test 1: play through the Music app") { Task { await t.start(.system) } }
-                big("Test 2: play inside Aura") { Task { await t.start(.own) } }
-                HStack {
-                    Button("Skip") { t.skip() }
-                    Spacer()
-                    Button(copied ? "Copied" : "Copy results") {
-                        UIPasteboard.general.string = t.lines.joined(separator: "\n")
-                        copied = true
-                    }
-                    Spacer()
-                    Button("Clear") { t.clear() }
-                }
-                .buttonStyle(.bordered)
-                Text("Now playing: \(t.nowPlaying)").font(.headline)
-                Text(t.lines.reversed().joined(separator: "\n"))
-                    .font(.caption.monospaced())
-                    .textSelection(.enabled)
-            }
-            .padding()
-            .frame(maxWidth: .infinity, alignment: .leading)
+    func application(_ app: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        let fm = FileManager.default
+        let home = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        try? fm.createDirectory(at: home, withIntermediateDirectories: true)
+        let db = home.appendingPathComponent("aura.db")
+        // The first time, start from the taste the computer put in this build. After that, the phone's own data stays.
+        if !fm.fileExists(atPath: db.path), let seed = Bundle.main.url(forResource: "seed", withExtension: "db") {
+            do { try fm.copyItem(at: seed, to: db) } catch { Log.add("seed: \(error)") }
         }
-        .preferredColorScheme(.dark)
-        .onChange(of: phase) { now in
-            copied = false
-            if now == .background { t.left() }
-            if now == .active { t.cameBack() }
-        }
+        func text(_ n: String, _ e: String) -> String? { Bundle.main.url(forResource: n, withExtension: e).flatMap { try? String(contentsOf: $0, encoding: .utf8) } }
+
+        #if targetEnvironment(simulator)
+        music = PretendMusic()
+        #else
+        music = AppleMusic()
+        #endif
+        brain.onPlay = { [weak self] in self?.music.run($0) }
+        music.report = { [weak self] in self?.brain.player($0) }
+        brain.start(script: text("brain", "js") ?? "", dbFile: db.path, config: text("config", "json") ?? "{}", country: Locale.current.region?.identifier ?? "")
+
+        return true
     }
-
-    private func big(_ title: String, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title).font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
-        }
-        .buttonStyle(.borderedProminent)
-        .tint(.purple)
-        .disabled(t.busy)
+    func application(_ app: UIApplication, configurationForConnecting session: UISceneSession, options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let c = UISceneConfiguration(name: "Aura", sessionRole: session.role)
+        c.delegateClass = SceneDelegate.self
+        return c
     }
 }
 
-struct AuraTestApp: App {
-    var body: some Scene { WindowGroup { ContentView() } }
+final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+    var window: UIWindow?
+    private var brain: Brain { (UIApplication.shared.delegate as! AppDelegate).brain }
+
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
+        guard let scene = scene as? UIWindowScene else { return }
+        window = UIWindow(windowScene: scene)
+        window?.rootViewController = Screens(brain: brain)
+        window?.overrideUserInterfaceStyle = .dark
+        window?.makeKeyAndVisible()
+    }
+    func sceneDidBecomeActive(_ scene: UIScene) { brain.active(true) }
+    func sceneDidEnterBackground(_ scene: UIScene) { brain.active(false) }
 }
 
-AuraTestApp.main()
+UIApplicationMain(CommandLine.argc, CommandLine.unsafeArgv, nil, NSStringFromClass(AppDelegate.self))
