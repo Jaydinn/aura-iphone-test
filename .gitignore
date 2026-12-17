@@ -1,0 +1,4 @@
+# Built apps and personal song lists stay on this computer.
+/ready/
+/build/
+/songs.local.json

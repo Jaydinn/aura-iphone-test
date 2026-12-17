@@ -1,0 +1,30 @@
+name: build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ipa:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          APP=out/Payload/AuraTest.app
+          mkdir -p "$APP"
+          xcrun -sdk iphoneos swiftc -O -swift-version 5 -target arm64-apple-ios16.0 App/main.swift -o "$APP/AuraTest"
+          cp App/Info.plist App/songs.json "$APP/"
+          /usr/libexec/PlistBuddy -c "Add :DTPlatformName string iphoneos" -c "Add :DTSDKName string $(xcrun -sdk iphoneos --show-sdk-version | sed 's/^/iphoneos/')" "$APP/Info.plist"
+          plutil -lint "$APP/Info.plist"
+          file "$APP/AuraTest"
+          cd out && zip -qry AuraTest-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AuraTest-unsigned
+          path: out/AuraTest-unsigned.ipa
+          if-no-files-found: error
