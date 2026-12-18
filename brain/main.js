@@ -26,7 +26,21 @@ const api = createApi({ store, engine, onChange: (op) => sync.log(op),
   } });
 const sync = createSync({ store, engine, api });
 
-const emit = (x) => __ui(JSON.stringify(x));
+// The lock screen's moving cover: tell the player about each song as it comes on (the phone draws the video itself).
+const lockArt = () => store.setting('lockart') !== 'off';
+let artFor = null;
+function art(st) {
+  const it = st.item;
+  if (!it || it.id === artFor) return;
+  const sid = matchedId(store, it.id);
+  if (!sid) return;
+  artFor = it.id;
+  const audio = store.track(it.id)?.audio || {};
+  __play(JSON.stringify({ cmd: 'art', ids: [String(sid)], title: it.title, artist: it.artist, cover: it.cover_xl || it.cover,
+    bpm: audio.bpm || 0, energy: audio.energy ?? 0.5 }));
+}
+__play(JSON.stringify({ cmd: 'lockart', on: lockArt() }));
+const emit = (x) => { if (x?.type === 'state') art(x); __ui(JSON.stringify(x)); };
 const conductor = createConductor({ api: { call: (m, p, q, b) => route(m, p, q, b) }, store, find, send: (c) => __play(JSON.stringify(c)), show: emit });
 
 // The queue, minus songs Apple Music doesn't have. The first few are ones it can play right away, so Next never waits;
@@ -75,6 +89,9 @@ async function route(method, path, query = new URLSearchParams(), body = {}) {
     case '/native/command': conductor.command(body.cmd, body.arg); return ok();
     case '/native/state': return ok(conductor.state());
     case '/native/preview': return ok({ url: await api.freshPreview(+query.get('id')) });
+    case '/native/lockart':
+      if (method === 'POST') { store.setSetting('lockart', body.on ? 'on' : 'off'); __play(JSON.stringify({ cmd: 'lockart', on: !!body.on })); }
+      return ok({ on: lockArt() });
     case '/native/sync':
       if (method === 'POST') { if (Array.isArray(body.computers)) store.setSetting('sync:address', JSON.stringify(body.computers)); try { await syncNow(); } catch {} }
       return ok(syncState());

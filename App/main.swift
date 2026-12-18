@@ -1,5 +1,6 @@
 import UIKit
 import WebKit
+import AVFoundation
 
 // Aura on the iPhone. The screens are Aura's own web page, shown from inside the app (aura://app); Brain runs the engine
 // and AppleMusic plays the songs.
@@ -28,6 +29,7 @@ final class Screens: UIViewController, WKScriptMessageHandlerWithReply, WKURLSch
         c.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "aura")
         c.allowsInlineMediaPlayback = true
         c.mediaTypesRequiringUserActionForPlayback = []
+        fullRate(c.preferences)
         web = WKWebView(frame: view.bounds, configuration: c)
         web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         web.isOpaque = false
@@ -42,6 +44,20 @@ final class Screens: UIViewController, WKScriptMessageHandlerWithReply, WKURLSch
             self?.web.callAsyncJavaScript("window.auraEvent && window.auraEvent(JSON.parse(x))", arguments: ["x": json], in: nil, in: .page, completionHandler: nil)
         }
         load()
+    }
+    // WebKit holds pages to 60 frames a second even on a 120 Hz screen, and only Safari gets a switch for it. Aura isn't
+    // going to the App Store, so it flips WebKit's own internal switch when it's there (and carries on at 60 when not).
+    private func fullRate(_ prefs: WKPreferences) {
+        let list = NSSelectorFromString("_features"), set = NSSelectorFromString("_setEnabled:forFeature:")
+        guard WKPreferences.responds(to: list), prefs.responds(to: set),
+              let features = WKPreferences.perform(list)?.takeUnretainedValue() as? [NSObject] else { Log.add("120 Hz: not offered"); return }
+        for f in features where f.responds(to: NSSelectorFromString("key")) && (f.value(forKey: "key") as? String) == "PreferPageRenderingUpdatesNear60FPSEnabled" {
+            typealias Set = @convention(c) (AnyObject, Selector, Bool, AnyObject) -> Void
+            unsafeBitCast(prefs.method(for: set), to: Set.self)(prefs, set, false, f)
+            Log.add("120 Hz: on")
+            return
+        }
+        Log.add("120 Hz: switch not found")
     }
     private func load() { web.load(URLRequest(url: URL(string: "aura://app/index.html")!)) }
 
@@ -114,6 +130,34 @@ final class Screens: UIViewController, WKScriptMessageHandlerWithReply, WKURLSch
     }
 }
 
+#if targetEnvironment(simulator)
+// For checking the lock screen video without a phone: render one from a made-up cover and save a few of its frames.
+func lockArtSample() {
+    let cover = UIGraphicsImageRenderer(size: CGSize(width: 600, height: 600)).image { r in
+        let c = r.cgContext
+        let g = CGGradient(colorsSpace: nil, colors: [UIColor(red: 0.95, green: 0.3, blue: 0.45, alpha: 1).cgColor,
+                                                      UIColor(red: 0.25, green: 0.15, blue: 0.6, alpha: 1).cgColor] as CFArray, locations: nil)!
+        c.drawLinearGradient(g, start: .zero, end: CGPoint(x: 600, y: 600), options: [])
+        UIColor(red: 1, green: 0.85, blue: 0.3, alpha: 1).setFill()
+        c.fillEllipse(in: CGRect(x: 170, y: 150, width: 260, height: 260))
+        ("SAMPLE" as NSString).draw(at: CGPoint(x: 40, y: 500), withAttributes: [.font: UIFont.boldSystemFont(ofSize: 60), .foregroundColor: UIColor.white])
+    }
+    let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    let file = docs.appendingPathComponent("lockart.mp4")
+    let started = Date()
+    do { try Loop.make(cover, bpm: 120, energy: 0.8, to: file) } catch { Log.add("LOCKART FAILED \(error)"); return }
+    Log.add(String(format: "LOCKART rendered in %.1f s", Date().timeIntervalSince(started)))
+    let gen = AVAssetImageGenerator(asset: AVURLAsset(url: file))
+    gen.requestedTimeToleranceBefore = .zero
+    gen.requestedTimeToleranceAfter = .zero
+    for (i, t) in [0.0, 0.1, 2.05, 7.95].enumerated() {
+        if let img = try? gen.copyCGImage(at: CMTime(seconds: t, preferredTimescale: 600), actualTime: nil),
+           let png = UIImage(cgImage: img).pngData() { try? png.write(to: docs.appendingPathComponent("lockart-\(i).png")) }
+    }
+    Log.add("LOCKART frames saved")
+}
+#endif
+
 final class AppDelegate: UIResponder, UIApplicationDelegate {
     let brain = Brain()
     private var music: MusicPlayer!
@@ -131,6 +175,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 
         #if targetEnvironment(simulator)
         music = PretendMusic()
+        if ProcessInfo.processInfo.environment["AURA_LOCKART"] != nil { DispatchQueue.global().async { lockArtSample() } }
         #else
         music = AppleMusic()
         #endif

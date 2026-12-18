@@ -11,6 +11,9 @@ struct Command: Decodable {
     let cmd: String
     var ids: [String]?
     var to: Double?
+    var title: String?, artist: String?, cover: String?
+    var bpm: Double?, energy: Double?
+    var on: Bool?
 }
 
 final class AppleMusic: MusicPlayer {
@@ -21,6 +24,7 @@ final class AppleMusic: MusicPlayer {
     private var editing = false
     private var turn = 0
     private var ticker: Timer?
+    private let lock = LockArt()
 
     init() {
         player.beginGeneratingPlaybackNotifications()
@@ -35,6 +39,9 @@ final class AppleMusic: MusicPlayer {
         let item = player.nowPlayingItem
         report?(["id": item?.playbackStoreID ?? "", "pos": t.isFinite ? max(0, t) : 0, "dur": item?.playbackDuration ?? 0,
                  "state": playing ? "playing" : player.playbackState == .stopped ? "stopped" : "paused"])
+        if let id = item?.playbackStoreID, !id.isEmpty {
+            lock.playing(id, duration: item?.playbackDuration ?? 0, elapsed: t.isFinite ? max(0, t) : 0, playing: playing)
+        }
         if playing, ticker == nil {
             ticker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tell() }
         } else if !playing { ticker?.invalidate(); ticker = nil }
@@ -54,7 +61,9 @@ final class AppleMusic: MusicPlayer {
         case "upcoming": wanted = c.ids; edit()
         case "play": player.play()
         case "pause": player.pause()
-        case "seek": if let t = c.to { player.currentPlaybackTime = t; tell() }
+        case "seek": if let t = c.to { player.currentPlaybackTime = t; tell(); lock.seeked(t) }
+        case "art": art(c, lock)
+        case "lockart": lock.enabled = c.on ?? false
         default: break
         }
     }
@@ -103,6 +112,13 @@ final class AppleMusic: MusicPlayer {
             }
         })
     }
+}
+
+// What the engine says about the song it put on, for the lock screen.
+func art(_ c: Command, _ lock: LockArt) {
+    guard let id = c.ids?.first else { return }
+    lock.want(id, ArtInfo(title: c.title ?? "", artist: c.artist ?? "", cover: c.cover.flatMap(URL.init(string:)),
+                          bpm: c.bpm ?? 0, energy: c.energy ?? 0.5))
 }
 
 #if targetEnvironment(simulator)

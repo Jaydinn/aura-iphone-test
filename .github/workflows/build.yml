@@ -16,7 +16,7 @@ jobs:
           set -euo pipefail
           make_app() { # sdk target folder
             mkdir -p "$3"
-            xcrun -sdk "$1" swiftc -O -swift-version 5 -target "$2" App/main.swift App/Brain.swift App/Player.swift -o "$3/Aura" 2>&1 | grep -v "Sendable" | grep -E "error|warning: (var|unused)" || true
+            xcrun -sdk "$1" swiftc -O -swift-version 5 -target "$2" App/main.swift App/Brain.swift App/Player.swift App/LockArt.swift -o "$3/Aura" 2>&1 | grep -v "Sendable" | grep -E "error|warning: (var|unused)" || true
             test -x "$3/Aura"
             cp App/Info.plist brain.js "$3/" && cp -R web "$3/web"
             cp web/icon-180.png "$3/AppIcon60x60@3x.png" && sips -z 120 120 web/icon-180.png --out "$3/AppIcon60x60@2x.png" >/dev/null
@@ -38,12 +38,13 @@ jobs:
           xcrun simctl boot "$UDID"; xcrun simctl bootstatus "$UDID" -b >/dev/null
           xcrun simctl install "$UDID" sim/Aura.app
           mkdir -p shots
-          SIMCTL_CHILD_AURA_SMOKE="$(cat smoke.js)" xcrun simctl launch "$UDID" app.aura.playertest
+          SIMCTL_CHILD_AURA_LOCKART=1 SIMCTL_CHILD_AURA_SMOKE="$(cat smoke.js)" xcrun simctl launch "$UDID" app.aura.playertest
           sleep 30; xcrun simctl io "$UDID" screenshot shots/1-home.png
           LOG="$(xcrun simctl get_app_container "$UDID" app.aura.playertest data)/Documents/log.txt"
           for i in $(seq 1 18); do sleep 8; grep -q SMOKE "$LOG" && break; [ "$i" = 5 ] && xcrun simctl io "$UDID" screenshot shots/2-mid.png; done
           xcrun simctl io "$UDID" screenshot shots/3-end.png
           cp "$LOG" shots/log.txt; cat "$LOG"
+          cp "$(dirname "$LOG")"/lockart* shots/ 2>/dev/null || true
           grep -q "SMOKE {" "$LOG"
       - uses: actions/upload-artifact@v4
         if: always()
