@@ -7,13 +7,14 @@ permissions:
   contents: read
 jobs:
   ipa:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - name: Build for iPhone and simulator
         run: |
           set -euo pipefail
+          X=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1); [ -n "$X" ] && sudo xcode-select -s "$X"; xcodebuild -version
           make_app() { # sdk target folder
             mkdir -p "$3"
             xcrun -sdk "$1" swiftc -O -swift-version 5 -target "$2" App/main.swift App/Brain.swift App/Player.swift App/LockArt.swift -o "$3/Aura" 2>&1 | grep -v "Sendable" | grep -E "error|warning: (var|unused)" || true
