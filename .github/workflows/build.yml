@@ -8,7 +8,7 @@ permissions:
 jobs:
   ipa:
     runs-on: macos-26
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: Build for iPhone and simulator
@@ -45,7 +45,10 @@ jobs:
           for i in $(seq 1 18); do sleep 8; grep -q SMOKE "$LOG" && break; [ "$i" = 5 ] && xcrun simctl io "$UDID" screenshot shots/2-mid.png; done
           xcrun simctl io "$UDID" screenshot shots/3-end.png
           cp "$LOG" shots/log.txt; cat "$LOG"
-          cp "$(dirname "$LOG")"/lockart* shots/ 2>/dev/null || true
+          for i in $(seq 1 45); do grep -q "LOCKART frames\|LOCKART FAILED\|video failed\|encoder stopped" "$LOG" && break; sleep 8; done
+          grep "lock screen\|LOCKART" "$LOG" || true
+          cp "$LOG" shots/log.txt; cp "$(dirname "$LOG")"/lockart* shots/ 2>/dev/null || true
+          xcrun simctl shutdown all || true
           grep -q "SMOKE {" "$LOG"
       - uses: actions/upload-artifact@v4
         if: always()

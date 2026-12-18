@@ -156,10 +156,17 @@ enum Loop {
         writer.startSession(atSourceTime: .zero)
         let scene = Scene(cover, bpm: bpm, energy: energy)
         let frames = Int(seconds) * fps
-        var spent = Date()
+        let began = Date()
+        var drawing = 0.0, waiting = 0.0
         for f in 0..<frames {
-            if f == 1 { Log.add(String(format: "lock screen video: first frame took %.2f s", Date().timeIntervalSince(spent))); spent = Date() }
-            while !input.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.002) }
+            if f > 0 && f % 60 == 0 { Log.add(String(format: "lock screen video: %d frames, %.1f s drawing, %.1f s waiting on the encoder", f, drawing, waiting)) }
+            let w0 = Date()
+            while !input.isReadyForMoreMediaData {
+                Thread.sleep(forTimeInterval: 0.002)
+                if Date().timeIntervalSince(began) > 120 { throw NSError(domain: "Aura", code: 6, userInfo: [NSLocalizedDescriptionKey: "the video encoder stopped"]) }
+            }
+            waiting += Date().timeIntervalSince(w0)
+            let d0 = Date()
             guard let pool = adaptor.pixelBufferPool else { throw writer.error ?? NSError(domain: "Aura", code: 2) }
             var buffer: CVPixelBuffer?
             CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer)
@@ -171,6 +178,7 @@ enum Loop {
                 scene.draw(ctx, at: Double(f) / Double(fps))
             }
             CVPixelBufferUnlockBaseAddress(pb, [])
+            drawing += Date().timeIntervalSince(d0)
             if !adaptor.append(pb, withPresentationTime: CMTime(value: CMTimeValue(f), timescale: CMTimeScale(fps))) {
                 throw writer.error ?? NSError(domain: "Aura", code: 4)
             }
