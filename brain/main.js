@@ -28,16 +28,19 @@ const sync = createSync({ store, engine, api });
 
 // The lock screen's moving cover: tell the player about each song as it comes on (the phone draws the video itself).
 const lockArt = () => store.setting('lockart') !== 'off';
-let artFor = null;
+// The song after it goes too, so its video is ready by the time it comes on.
+const artSent = [];
 function art(st) {
-  const it = st.item;
-  if (!it || it.id === artFor) return;
-  const sid = matchedId(store, it.id);
-  if (!sid) return;
-  artFor = it.id;
-  const audio = store.track(it.id)?.audio || {};
-  __play(JSON.stringify({ cmd: 'art', ids: [String(sid)], title: it.title, artist: it.artist, cover: it.cover_xl || it.cover,
-    bpm: audio.bpm || 0, energy: audio.energy ?? 0.5 }));
+  for (const it of [st.item, st.queue?.[0]]) {
+    if (!it || artSent.includes(it.id)) continue;
+    const sid = matchedId(store, it.id);
+    if (!sid) continue;
+    artSent.push(it.id);
+    if (artSent.length > 12) artSent.shift();
+    const audio = store.track(it.id)?.audio || {};
+    __play(JSON.stringify({ cmd: 'art', ids: [String(sid)], title: it.title, artist: it.artist, cover: it.cover_xl || it.cover,
+      bpm: audio.bpm || 0, energy: audio.energy ?? 0.5 }));
+  }
 }
 __play(JSON.stringify({ cmd: 'lockart', on: lockArt() }));
 const emit = (x) => { if (x?.type === 'state') art(x); __ui(JSON.stringify(x)); };

@@ -135,9 +135,9 @@ final class LockArt {
     }
 }
 
-// Draws Aura's player look into an 8-second 3:4 loop. Everything moves on whole cycles of the loop, so it repeats seamlessly.
+// Draws Aura's player look into a 6-second 3:4 loop. Everything moves on whole cycles of the loop, so it repeats seamlessly.
 enum Loop {
-    static let width = 900, height = 1200, fps = 30, seconds = 8.0
+    static let width = 900, height = 1200, fps = 30, seconds = 6.0
 
     static func make(_ cover: UIImage, bpm: Double, energy: Double, to file: URL) throws {
         let tmp = file.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".mp4")
@@ -156,7 +156,9 @@ enum Loop {
         writer.startSession(atSourceTime: .zero)
         let scene = Scene(cover, bpm: bpm, energy: energy)
         let frames = Int(seconds) * fps
+        var spent = Date()
         for f in 0..<frames {
+            if f == 1 { Log.add(String(format: "lock screen video: first frame took %.2f s", Date().timeIntervalSince(spent))); spent = Date() }
             while !input.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.002) }
             guard let pool = adaptor.pixelBufferPool else { throw writer.error ?? NSError(domain: "Aura", code: 2) }
             var buffer: CVPixelBuffer?
@@ -185,6 +187,10 @@ enum Loop {
     final class Scene {
         let W = CGFloat(Loop.width), H = CGFloat(Loop.height)
         let backdrop: CGImage?, card: CGImage?, colors: [CGColor]
+        // Everything soft (the blurred cover, the lights, the halo) is drawn at a quarter size and scaled up: it's blurry
+        // anyway, and it's most of the pixels.
+        static let shrink: CGFloat = 4
+        let soft: CGContext?
         let side: CGFloat, center: CGPoint, radius: CGFloat, pad: CGFloat
         let beats: Double, strength: Double
         var edge: [(p: CGPoint, n: CGPoint, u: Double)] = []
@@ -199,8 +205,10 @@ enum Loop {
             beats = bpm > 40 ? max(4, (bpm * Loop.seconds / 60).rounded()) : 0
             strength = bpm > 40 ? 0.35 + 0.65 * min(1, max(0, energy)) : 0.25
             colors = Scene.palette(cover)
-            backdrop = Scene.blurred(cover, width: W * 1.25, height: H * 1.25)
-            card = Scene.card(cover, side: side, radius: radius, pad: pad)
+            backdrop = Scene.blurred(cover, width: W * 1.25 / Scene.shrink, height: H * 1.25 / Scene.shrink).flatMap(Scene.solid)
+            card = Scene.card(cover, side: side, radius: radius, pad: pad).flatMap(Scene.solid)
+            soft = CGContext(data: nil, width: Int(W / Scene.shrink), height: Int(H / Scene.shrink), bitsPerComponent: 8, bytesPerRow: 0,
+                             space: Scene.rgb, bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
             edge = Scene.outline(side: side, radius: radius, count: 260)
         }
 
@@ -208,29 +216,35 @@ enum Loop {
             let cycle = t / Loop.seconds * 2 * .pi       // one full turn per loop
             let beat = beats > 0 ? (t * beats / Loop.seconds).truncatingRemainder(dividingBy: 1) : 0
             let pulse = beats > 0 ? exp(-5 * beat) * strength : 0.12 + 0.12 * sin(cycle * 2)
-            ctx.setFillColor(UIColor(red: 0.06, green: 0.05, blue: 0.09, alpha: 1).cgColor)
-            ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
-            // The cover, blurred huge behind everything, drifting slowly.
-            if let bg = backdrop {
-                let dx = CGFloat(sin(cycle)) * W * 0.05, dy = CGFloat(cos(cycle)) * H * 0.03
-                ctx.setAlpha(0.75)
-                ctx.draw(bg, in: CGRect(x: -W * 0.125 + dx, y: -H * 0.125 + dy, width: W * 1.25, height: H * 1.25))
-                ctx.setAlpha(1)
+            if let s = soft {
+                let k = 1 / Scene.shrink
+                s.saveGState()
+                s.scaleBy(x: k, y: k)                    // draw in full-size units
+                s.setFillColor(CGColor(colorSpace: Scene.rgb, components: [0.06, 0.05, 0.09, 1])!)
+                s.fill(CGRect(x: 0, y: 0, width: W, height: H))
+                // The cover, blurred huge behind everything, drifting slowly.
+                if let bg = backdrop {
+                    let dx = CGFloat(sin(cycle)) * W * 0.05, dy = CGFloat(cos(cycle)) * H * 0.03
+                    s.setAlpha(0.75)
+                    s.draw(bg, in: CGRect(x: -W * 0.125 + dx, y: -H * 0.125 + dy, width: W * 1.25, height: H * 1.25))
+                    s.setAlpha(1)
+                }
+                // Colored lights wandering around the art, like the player's ambient lights.
+                for (j, c) in colors.enumerated() {
+                    let a = cycle * Double(j % 2 == 0 ? 1 : -1) + Double(j) * 1.57
+                    let p = CGPoint(x: center.x + CGFloat(cos(a)) * W * 0.28, y: center.y + CGFloat(sin(a * 2)) * H * 0.16)
+                    glow(s, at: p, radius: W * CGFloat(0.42 + 0.1 * pulse), color: c, alpha: 0.30 + 0.25 * pulse)
+                }
+                // Darken the top and bottom so the clock and the controls stay readable.
+                s.drawLinearGradient(Scene.shade, start: CGPoint(x: 0, y: H), end: .zero, options: [])
+                // A soft halo right behind the art that swells on the beat.
+                glow(s, at: center, radius: side * CGFloat(0.95 + 0.15 * pulse), color: colors[0], alpha: 0.55 + 0.3 * pulse)
+                s.restoreGState()
+                if let img = s.makeImage() {
+                    ctx.interpolationQuality = .medium
+                    ctx.draw(img, in: CGRect(x: 0, y: 0, width: W, height: H))
+                }
             }
-            // Colored lights wandering around the art, like the player's ambient lights.
-            for (j, c) in colors.enumerated() {
-                let a = cycle * Double(j % 2 == 0 ? 1 : -1) + Double(j) * 1.57
-                let p = CGPoint(x: center.x + CGFloat(cos(a)) * W * 0.28, y: center.y + CGFloat(sin(a * 2)) * H * 0.16)
-                let r = W * CGFloat(0.42 + 0.1 * pulse)
-                glow(ctx, at: p, radius: r, color: c, alpha: 0.30 + 0.25 * pulse)
-            }
-            // Darken the top and bottom so the clock and the controls stay readable.
-            let shade = CGGradient(colorsSpace: nil, colors: [UIColor(white: 0, alpha: 0.55).cgColor, UIColor(white: 0, alpha: 0.05).cgColor,
-                                                              UIColor(white: 0, alpha: 0.05).cgColor, UIColor(white: 0, alpha: 0.7).cgColor] as CFArray,
-                                   locations: [0, 0.3, 0.68, 1])!
-            ctx.drawLinearGradient(shade, start: CGPoint(x: 0, y: H), end: .zero, options: [])
-            // A soft halo right behind the art that swells on the beat.
-            glow(ctx, at: center, radius: side * CGFloat(0.95 + 0.15 * pulse), color: colors[0], alpha: 0.55 + 0.3 * pulse)
             ring(ctx, cycle: cycle, pulse: pulse)
             // The cover itself, breathing slightly with the beat.
             if let card {
@@ -258,7 +272,7 @@ enum Loop {
             let angle = cycle
             let from = CGPoint(x: center.x + CGFloat(cos(angle)) * side, y: center.y + CGFloat(sin(angle)) * side)
             let to = CGPoint(x: center.x - CGFloat(cos(angle)) * side, y: center.y - CGFloat(sin(angle)) * side)
-            let fill = CGGradient(colorsSpace: nil, colors: (colors + [colors[0]]) as CFArray, locations: nil)!
+            let fill = CGGradient(colorsSpace: Scene.rgb, colors: (colors + [colors[0]]) as CFArray, locations: nil)!
             func paint(_ p: CGPath, alpha: CGFloat, stroke: CGFloat = 0) {
                 ctx.saveGState()
                 ctx.addPath(p)
@@ -281,8 +295,10 @@ enum Loop {
         }
 
         private func glow(_ ctx: CGContext, at p: CGPoint, radius: CGFloat, color: CGColor, alpha: Double) {
-            let c = color.copy(alpha: CGFloat(max(0, min(1, alpha)))) ?? color
-            let g = CGGradient(colorsSpace: nil, colors: [c, c.copy(alpha: 0)!] as CFArray, locations: [0, 1])!
+            // An eased falloff, so a glow has no visible rim.
+            let a = CGFloat(max(0, min(1, alpha)))
+            let stops: [(CGFloat, CGFloat)] = [(0, 1), (0.25, 0.8), (0.5, 0.42), (0.75, 0.13), (1, 0)]
+            let g = CGGradient(colorsSpace: Scene.rgb, colors: stops.map { color.copy(alpha: a * $0.1)! } as CFArray, locations: stops.map { $0.0 })!
             ctx.drawRadialGradient(g, startCenter: p, startRadius: 0, endCenter: p, endRadius: radius, options: [])
         }
 
@@ -332,7 +348,23 @@ enum Loop {
             }
             if chosen.isEmpty { chosen = [0.75, 0.9] }
             while chosen.count < 4 { chosen.append((chosen[chosen.count % max(1, chosen.count)] + 0.06).truncatingRemainder(dividingBy: 1)) }
-            return chosen.map { UIColor(hue: $0, saturation: 0.72, brightness: 0.95, alpha: 1).cgColor }
+            return chosen.map { h in
+                var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0
+                UIColor(hue: h, saturation: 0.72, brightness: 0.95, alpha: 1).getRed(&r, green: &g, blue: &b, alpha: nil)
+                return CGColor(colorSpace: rgb, components: [r, g, b, 1])!
+            }
+        }
+
+        static let rgb = CGColorSpaceCreateDeviceRGB()
+        static let shade = CGGradient(colorsSpace: rgb, colors: [0.55, 0.05, 0.05, 0.7].map { CGColor(colorSpace: rgb, components: [0, 0, 0, $0])! } as CFArray,
+                                      locations: [0, 0.3, 0.68, 1])!
+
+        // A plain bitmap copy, so drawing it each frame doesn't redo whatever produced it.
+        static func solid(_ image: CGImage) -> CGImage? {
+            let ctx = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0, space: rgb,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+            ctx?.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+            return ctx?.makeImage()
         }
 
         static func blurred(_ image: UIImage, width: CGFloat, height: CGFloat) -> CGImage? {
