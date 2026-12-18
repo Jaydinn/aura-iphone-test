@@ -27,10 +27,12 @@ const api = createApi({ store, engine, onChange: (op) => sync.log(op),
 const sync = createSync({ store, engine, api });
 
 // The lock screen's moving cover: tell the player about each song as it comes on (the phone draws the video itself).
-const lockArt = () => store.setting('lockart') !== 'off';
+// Off unless you turn it on: it costs a few seconds of processor work per song, and iOS may not show it with Apple Music playing.
+const lockArt = () => store.setting('lockart') === 'on';
 // The next few go too, so their videos are ready by the time they come on (made while Aura is open if possible).
 const artSent = [];
 function art(st) {
+  if (!lockArt()) return;
   for (const it of [st.item, ...(st.queue || []).slice(0, 3)]) {
     if (!it || artSent.includes(it.id)) continue;
     const sid = matchedId(store, it.id);
