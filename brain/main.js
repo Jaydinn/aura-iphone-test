@@ -28,10 +28,10 @@ const sync = createSync({ store, engine, api });
 
 // The lock screen's moving cover: tell the player about each song as it comes on (the phone draws the video itself).
 const lockArt = () => store.setting('lockart') !== 'off';
-// The song after it goes too, so its video is ready by the time it comes on.
+// The next few go too, so their videos are ready by the time they come on (made while Aura is open if possible).
 const artSent = [];
 function art(st) {
-  for (const it of [st.item, st.queue?.[0]]) {
+  for (const it of [st.item, ...(st.queue || []).slice(0, 3)]) {
     if (!it || artSent.includes(it.id)) continue;
     const sid = matchedId(store, it.id);
     if (!sid) continue;

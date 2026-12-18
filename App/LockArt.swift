@@ -92,7 +92,7 @@ final class LockArt {
     private func video(_ id: String) -> Task<URL?, Never> {
         if let t = videos[id] { return t }
         let pic = picture(id), a = info[id]
-        let file = Self.folder.appendingPathComponent("\(id)-v1.mp4")
+        let file = Self.folder.appendingPathComponent("\(id)-v2.mov")
         let t = Task<URL?, Never> {
             if FileManager.default.fileExists(atPath: file.path) { return file }
             guard let img = await pic.value, let a else { return nil }
@@ -122,7 +122,7 @@ final class LockArt {
         return (make("tall", square: false), make("square", square: true))
     }
 
-    // Keep the newest 40 videos.
+    // Keep the newest 16 videos (a Motion JPEG one can be several MB).
     private static func tidy() {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
@@ -130,7 +130,7 @@ final class LockArt {
             let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             return da > db
-        }.dropFirst(40)
+        }.dropFirst(16)
         for f in old { try? fm.removeItem(at: f) }
     }
 }
@@ -139,10 +139,25 @@ final class LockArt {
 enum Loop {
     static let width = 900, height = 1200, fps = 30, seconds = 6.0
 
+    // H.264 first (small files). iOS may refuse the hardware encoder while Aura is in the background, and the simulator's
+    // is very slow, so if it fails or stalls the loop is written as Motion JPEG instead, which the processor does itself.
     static func make(_ cover: UIImage, bpm: Double, energy: Double, to file: URL) throws {
-        let tmp = file.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".mp4")
-        let writer = try AVAssetWriter(outputURL: tmp, fileType: .mp4)
-        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+        let scene = Scene(cover, bpm: bpm, energy: energy)
+        do { try write(scene, to: file, jpeg: false) }
+        catch {
+            Log.add("lock screen video: H.264 didn't work (\(error.localizedDescription)), using Motion JPEG")
+            try write(scene, to: file, jpeg: true)
+        }
+    }
+
+    private static func write(_ scene: Scene, to file: URL, jpeg: Bool) throws {
+        let tmp = file.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".mov")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let writer = try AVAssetWriter(outputURL: tmp, fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: jpeg ? [
+            AVVideoCodecKey: AVVideoCodecType.jpeg, AVVideoWidthKey: width, AVVideoHeightKey: height,
+            AVVideoCompressionPropertiesKey: [AVVideoQualityKey: 0.62],
+        ] : [
             AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height,
             AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 5_000_000, AVVideoExpectedSourceFrameRateKey: fps],
         ])
@@ -154,16 +169,15 @@ enum Loop {
         writer.add(input)
         guard writer.startWriting() else { throw writer.error ?? NSError(domain: "Aura", code: 1) }
         writer.startSession(atSourceTime: .zero)
-        let scene = Scene(cover, bpm: bpm, energy: energy)
         let frames = Int(seconds) * fps
         let began = Date()
         var drawing = 0.0, waiting = 0.0
         for f in 0..<frames {
-            if f > 0 && f % 60 == 0 { Log.add(String(format: "lock screen video: %d frames, %.1f s drawing, %.1f s waiting on the encoder", f, drawing, waiting)) }
+            if f > 0 && f % 90 == 0 { Log.add(String(format: "lock screen video%@: %d frames, %.1f s drawing, %.1f s waiting on the encoder", jpeg ? " (JPEG)" : "", f, drawing, waiting)) }
             let w0 = Date()
             while !input.isReadyForMoreMediaData {
                 Thread.sleep(forTimeInterval: 0.002)
-                if Date().timeIntervalSince(began) > 120 { throw NSError(domain: "Aura", code: 6, userInfo: [NSLocalizedDescriptionKey: "the video encoder stopped"]) }
+                if Date().timeIntervalSince(w0) > 8 || writer.status == .failed { writer.cancelWriting(); throw writer.error ??  NSError(domain: "Aura", code: 6, userInfo: [NSLocalizedDescriptionKey: "the video encoder stopped"]) }
             }
             waiting += Date().timeIntervalSince(w0)
             let d0 = Date()
@@ -188,6 +202,8 @@ enum Loop {
         writer.finishWriting { done.signal() }
         done.wait()
         guard writer.status == .completed else { throw writer.error ?? NSError(domain: "Aura", code: 5) }
+        Log.add(String(format: "lock screen video%@ written in %.1f s, %d KB", jpeg ? " (JPEG)" : "", Date().timeIntervalSince(began),
+                       ((try? FileManager.default.attributesOfItem(atPath: tmp.path)[.size] as? Int) ?? 0) / 1024))
         try? FileManager.default.removeItem(at: file)
         try FileManager.default.moveItem(at: tmp, to: file)
     }
@@ -380,7 +396,7 @@ enum Loop {
             let input = CIImage(cgImage: cg)
             let scale = max(width / input.extent.width, height / input.extent.height)
             let sized = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            let blur = sized.clampedToExtent().applyingGaussianBlur(sigma: 60)
+            let blur = sized.clampedToExtent().applyingGaussianBlur(sigma: 15)   // drawn at a quarter size, so this is 60 on screen
                 .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1.5, kCIInputBrightnessKey: -0.18])
             let crop = CGRect(x: (sized.extent.width - width) / 2, y: (sized.extent.height - height) / 2, width: width, height: height)
             return CIContext(options: [.useSoftwareRenderer: false]).createCGImage(blur, from: crop)

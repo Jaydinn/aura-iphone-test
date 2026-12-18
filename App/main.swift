@@ -143,7 +143,7 @@ func lockArtSample() {
         ("SAMPLE" as NSString).draw(at: CGPoint(x: 40, y: 500), withAttributes: [.font: UIFont.boldSystemFont(ofSize: 60), .foregroundColor: UIColor.white])
     }
     let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-    let file = docs.appendingPathComponent("lockart.mp4")
+    let file = docs.appendingPathComponent("lockart.mov")
     let started = Date()
     do { try Loop.make(cover, bpm: 120, energy: 0.8, to: file) } catch { Log.add("LOCKART FAILED \(error)"); return }
     Log.add(String(format: "LOCKART rendered in %.1f s", Date().timeIntervalSince(started)))
